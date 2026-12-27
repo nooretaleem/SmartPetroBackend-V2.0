@@ -1,4 +1,38 @@
 const db = require('../models/db');
+const { resolveBankGlAccountId } = require('../helpers/glHelper');
+
+/**
+ * Resolve GL account IDs for expense debit (6000) and cash/bank credit (1000 or 1010/linked bank).
+ */
+async function resolveExpenseGlAccounts(connection, isBank, accountId) {
+    const [expAcc] = await connection.execute(`SELECT id FROM gl_accounts WHERE account_code = '6000' LIMIT 1`);
+    let expAccId = expAcc.length > 0 ? expAcc[0].id : null;
+    if (!expAccId) {
+        const [newExp] = await connection.execute(`
+            INSERT INTO gl_accounts (account_code, account_name, account_type, statement_group, normal_balance) 
+            VALUES ('6000', 'Operating Expenses', 'EXPENSE', 'Operating Expenses', 'DEBIT')
+        `);
+        expAccId = newExp.insertId;
+    }
+
+    let creditAccId = null;
+    if (isBank) {
+        creditAccId = await resolveBankGlAccountId(connection, accountId || null);
+    } else {
+        const [cashAcc] = await connection.execute(`SELECT id FROM gl_accounts WHERE account_code = '1000' LIMIT 1`);
+        if (cashAcc.length > 0) {
+            creditAccId = cashAcc[0].id;
+        } else {
+            const [newCash] = await connection.execute(`
+                INSERT INTO gl_accounts (account_code, account_name, account_type, statement_group, normal_balance) 
+                VALUES ('1000', 'Cash in Hand', 'ASSET', 'Current Assets', 'DEBIT')
+            `);
+            creditAccId = newCash.insertId;
+        }
+    }
+
+    return { expAccId, creditAccId };
+}
 
 function resolveAuditUser(req) {
     const b = req.body || {};
@@ -14,42 +48,90 @@ function resolveAuditUser(req) {
     ).toString().trim() || 'System';
 }
 
-// Get all expenses
+// Get all expenses (combines direct expenses + Daily Sales Entry daily_expenses without double-counting)
 exports.getExpenses = async (req, res) => {
     try {
         const expense_type = req.query.expense_type; // 'BUSINESS' or 'PERSONAL'
+        const dateFilter = String(req.query.date || '').trim().slice(0, 10);
+        const pumpId = req.query.pump_id ? parseInt(req.query.pump_id, 10) : null;
 
-        let query = `
-            SELECT 
-                e.id,
-                e.category_id,
-                e.transaction_id,
-                e.amount,
-                e.expense_date,
-                e.description,
-                e.CD,
-                ec.name as category_name,
-                ec.expense_type,
-                t.Purpose as transaction_purpose,
-                t.AccountID,
-                t.cash_in_hand_id,
-                t.PaymentMode,
-                t.ReferenceNo
-            FROM expenses e
-            LEFT JOIN expense_categories ec ON e.category_id = ec.id
-            LEFT JOIN transactions t ON e.transaction_id = t.ID
-           
-        `;
-
-        const params = [];
+        const expWhere = ['e.active = 1', '(t.active = 1 OR t.ID IS NULL)'];
+        const expParams = [];
         if (expense_type && (expense_type === 'BUSINESS' || expense_type === 'PERSONAL')) {
-            query += ' WHERE  e.active=1 and t.active=1 and ec.expense_type = ?';
-            params.push(expense_type);
+            expWhere.push('ec.expense_type = ?');
+            expParams.push(expense_type);
+        }
+        if (dateFilter && /^\d{4}-\d{2}-\d{2}$/.test(dateFilter)) {
+            expWhere.push('DATE(e.expense_date) = ?');
+            expParams.push(dateFilter);
         }
 
-        query += ' ORDER BY e.expense_date , e.CD DESC';
+        const dailyWhere = ['de.Active = 1'];
+        const dailyParams = [];
+        if (expense_type && (expense_type === 'BUSINESS' || expense_type === 'PERSONAL')) {
+            dailyWhere.push("COALESCE(ec.expense_type, 'BUSINESS') = ?");
+            dailyParams.push(expense_type);
+        }
+        if (dateFilter && /^\d{4}-\d{2}-\d{2}$/.test(dateFilter)) {
+            dailyWhere.push('DATE(dse.entry_date) = ?');
+            dailyParams.push(dateFilter);
+        }
+        if (pumpId && pumpId > 0) {
+            dailyWhere.push('dse.pump_id = ?');
+            dailyParams.push(pumpId);
+        }
 
-        const [rows] = await db.execute(query, params);
+        const query = `
+            SELECT * FROM (
+                SELECT
+                    e.id,
+                    e.category_id,
+                    e.transaction_id,
+                    e.amount,
+                    DATE_FORMAT(e.expense_date, '%Y-%m-%d') AS expense_date,
+                    e.description,
+                    e.CD,
+                    ec.name AS category_name,
+                    COALESCE(ec.expense_type, 'BUSINESS') AS expense_type,
+                    t.Purpose AS transaction_purpose,
+                    t.AccountID,
+                    t.cash_in_hand_id,
+                    t.PaymentMode,
+                    t.ReferenceNo,
+                    'EXPENSE' AS source_type
+                FROM expenses e
+                LEFT JOIN expense_categories ec ON e.category_id = ec.id
+                LEFT JOIN transactions t ON e.transaction_id = t.ID
+                WHERE ${expWhere.join(' AND ')}
+
+                UNION ALL
+
+                SELECT
+                    de.id,
+                    de.expense_category AS category_id,
+                    NULL AS transaction_id,
+                    de.amount,
+                    DATE_FORMAT(dse.entry_date, '%Y-%m-%d') AS expense_date,
+                    de.Description AS description,
+                    de.cd AS CD,
+                    COALESCE(ec.name, 'Other') AS category_name,
+                    COALESCE(ec.expense_type, 'BUSINESS') AS expense_type,
+                    'Daily Sales Register (Cash)' AS transaction_purpose,
+                    NULL AS AccountID,
+                    de.cash_management_id AS cash_in_hand_id,
+                    'Cash' AS PaymentMode,
+                    NULL AS ReferenceNo,
+                    'DAILY_SALES' AS source_type
+                FROM daily_expenses de
+                INNER JOIN cash_management cm ON de.cash_management_id = cm.id AND cm.Active = 1
+                INNER JOIN daily_sales_entries dse ON cm.daily_entry_id = dse.id AND dse.Active = 1
+                LEFT JOIN expense_categories ec ON de.expense_category = ec.id
+                WHERE ${dailyWhere.join(' AND ')}
+            ) combined_expenses
+            ORDER BY expense_date DESC, CD DESC
+        `;
+
+        const [rows] = await db.execute(query, [...expParams, ...dailyParams]);
         res.json(rows);
     } catch (err) {
         console.error('Error fetching expenses:', err);
@@ -209,11 +291,16 @@ exports.addExpense = async (req, res) => {
                 }
 
                 const currentBalance = parseFloat(accountRows[0].Balance) || 0;
-                if (currentBalance < amount) {
+                const expenseAmt = Number(amount) || 0;
+                if (currentBalance < expenseAmt) {
                     await connection.rollback();
                     connection.release();
+                    const roleStr = String(req.user?.role || req.session?.user?.role || req.body?.userRole || req.body?.role || '').trim().toLowerCase();
+                    const isAdmin = roleStr === 'admin' || roleStr === 'superadmin' || roleStr === 'super admin';
                     return res.status(400).json({
-                        message: `Insufficient balance. Available balance: ${currentBalance.toFixed(2)}, Required: ${amount.toFixed(2)}`
+                        message: isAdmin
+                            ? `Insufficient balance in selected account. Available: ${currentBalance.toFixed(2)}, Required: ${expenseAmt.toFixed(2)}`
+                            : 'Insufficient balance in selected account.'
                     });
                 }
             } else if (account_head === 'cash_in_hand') {
@@ -272,11 +359,16 @@ exports.addExpense = async (req, res) => {
                 const currentBalance = lastBalanceRow.length > 0 ? parseFloat(lastBalanceRow[0].balance || 0) : 0;
 
                 // Step 4: Check if balance is sufficient
-                if (currentBalance < amount) {
+                const expenseAmt = Number(amount) || 0;
+                if (currentBalance < expenseAmt) {
                     await connection.rollback();
                     connection.release();
+                    const roleStr = String(req.user?.role || req.session?.user?.role || req.body?.userRole || req.body?.role || '').trim().toLowerCase();
+                    const isAdmin = roleStr === 'admin' || roleStr === 'superadmin' || roleStr === 'super admin';
                     return res.status(400).json({
-                        message: `Insufficient cash in hand balance. Available balance: ${currentBalance.toFixed(2)}, Required: ${amount.toFixed(2)}`
+                        message: isAdmin
+                            ? `Insufficient balance in selected account. Available: ${currentBalance.toFixed(2)}, Required: ${expenseAmt.toFixed(2)}`
+                            : 'Insufficient balance in selected account.'
                     });
                 }
             }
@@ -387,6 +479,40 @@ exports.addExpense = async (req, res) => {
                 auditUser,
                 auditUser
             ]);
+
+            // GL Entry for Standalone Expense
+            const expenseAmount = Number(amount) || 0;
+            const expenseDate = expense_date ? expense_date.toString().substring(0, 10) : new Date().toISOString().substring(0, 10);
+
+            if (expenseAmount > 0) {
+                // 1. Create Journal Header
+                const [journal] = await connection.execute(`
+                    INSERT INTO gl_journals (entry_date, description, module_source, total_amount, CB) 
+                    VALUES (?, ?, 'EXPENSE', ?, ?)
+                `, [expenseDate, description || categoryName || 'Operating Expense', expenseAmount, auditUser]);
+                const journalId = journal.insertId;
+
+                // 2. Get Account IDs
+                const { expAccId, creditAccId } = await resolveExpenseGlAccounts(
+                    connection,
+                    account_head === 'bank',
+                    AccountID
+                );
+
+                if (expAccId && creditAccId) {
+                    // Debit Expense (6000)
+                    await connection.execute(`
+                        INSERT INTO gl_journal_lines (journal_id, account_id, debit, credit) 
+                        VALUES (?, ?, ?, 0)
+                    `, [journalId, expAccId, expenseAmount]);
+
+                    // Credit Cash (1000) or Bank
+                    await connection.execute(`
+                        INSERT INTO gl_journal_lines (journal_id, account_id, debit, credit) 
+                        VALUES (?, ?, 0, ?)
+                    `, [journalId, creditAccId, expenseAmount]);
+                }
+            }
 
             await connection.commit();
             connection.release();
@@ -543,11 +669,16 @@ exports.updateExpense = async (req, res) => {
                 }
 
                 const currentBalance = parseFloat(accountRows[0].Balance) || 0;
-                if (currentBalance < amount) {
+                const expenseAmt = Number(amount) || 0;
+                if (currentBalance < expenseAmt) {
                     await connection.rollback();
                     connection.release();
+                    const roleStr = String(req.user?.role || req.session?.user?.role || req.body?.userRole || req.body?.role || '').trim().toLowerCase();
+                    const isAdmin = roleStr === 'admin' || roleStr === 'superadmin' || roleStr === 'super admin';
                     return res.status(400).json({
-                        message: `Insufficient balance. Available balance: ${currentBalance.toFixed(2)}, Required: ${amount.toFixed(2)}`
+                        message: isAdmin
+                            ? `Insufficient balance in selected account. Available: ${currentBalance.toFixed(2)}, Required: ${expenseAmt.toFixed(2)}`
+                            : 'Insufficient balance in selected account.'
                     });
                 }
             } else if (account_head === 'cash_in_hand') {
@@ -606,11 +737,16 @@ exports.updateExpense = async (req, res) => {
                 const currentBalance = lastBalanceRow.length > 0 ? parseFloat(lastBalanceRow[0].balance || 0) : 0;
 
                 // Step 4: Check if balance is sufficient
-                if (currentBalance < amount) {
+                const expenseAmt = Number(amount) || 0;
+                if (currentBalance < expenseAmt) {
                     await connection.rollback();
                     connection.release();
+                    const roleStr = String(req.user?.role || req.session?.user?.role || req.body?.userRole || req.body?.role || '').trim().toLowerCase();
+                    const isAdmin = roleStr === 'admin' || roleStr === 'superadmin' || roleStr === 'super admin';
                     return res.status(400).json({
-                        message: `Insufficient cash in hand balance. Available balance: ${currentBalance.toFixed(2)}, Required: ${amount.toFixed(2)}`
+                        message: isAdmin
+                            ? `Insufficient balance in selected account. Available: ${currentBalance.toFixed(2)}, Required: ${expenseAmt.toFixed(2)}`
+                            : 'Insufficient balance in selected account.'
                     });
                 }
             }
@@ -714,6 +850,41 @@ exports.updateExpense = async (req, res) => {
                 auditUser,
                 id
             ]);
+
+            // GL Entry for Expense Update / Adjustment
+            const newAmount = Number(amount) || 0;
+            const expenseDiff = Math.round((newAmount - oldAmount) * 100) / 100;
+            if (expenseDiff !== 0) {
+                const absDiff = Math.abs(expenseDiff);
+                const expenseDateOnly = expense_date ? expense_date.toString().substring(0, 10) : new Date().toISOString().substring(0, 10);
+                const desc = expenseDiff > 0
+                    ? `Operating Expense Adjustment (Increase) - ${description || transactionPurpose || 'Expense'}`
+                    : `Operating Expense Adjustment (Decrease) - ${description || transactionPurpose || 'Expense'}`;
+
+                const [adjJournal] = await connection.execute(`
+                    INSERT INTO gl_journals (entry_date, description, module_source, total_amount, CB) 
+                    VALUES (?, ?, 'EXPENSE_ADJUSTMENT', ?, ?)
+                `, [expenseDateOnly, desc, absDiff, auditUser]);
+                const adjJournalId = adjJournal.insertId;
+
+                const { expAccId, creditAccId } = await resolveExpenseGlAccounts(
+                    connection,
+                    account_head === 'bank',
+                    AccountID
+                );
+
+                if (expAccId && creditAccId) {
+                    if (expenseDiff > 0) {
+                        // Expense increased: Debit Expense (6000), Credit Cash/Bank
+                        await connection.execute(`INSERT INTO gl_journal_lines (journal_id, account_id, debit, credit) VALUES (?, ?, ?, 0)`, [adjJournalId, expAccId, absDiff]);
+                        await connection.execute(`INSERT INTO gl_journal_lines (journal_id, account_id, debit, credit) VALUES (?, ?, 0, ?)`, [adjJournalId, creditAccId, absDiff]);
+                    } else {
+                        // Expense decreased: Debit Cash/Bank, Credit Expense (6000)
+                        await connection.execute(`INSERT INTO gl_journal_lines (journal_id, account_id, debit, credit) VALUES (?, ?, ?, 0)`, [adjJournalId, creditAccId, absDiff]);
+                        await connection.execute(`INSERT INTO gl_journal_lines (journal_id, account_id, debit, credit) VALUES (?, ?, 0, ?)`, [adjJournalId, expAccId, absDiff]);
+                    }
+                }
+            }
 
             await connection.commit();
             connection.release();
@@ -846,6 +1017,27 @@ exports.deleteExpense = async (req, res) => {
                 'UPDATE expenses SET Active = 0, MB = ?, MD = NOW() WHERE ID = ?',
                 [auditUser, id]
             );
+
+            // GL Entry for Expense Reversal (Deletion)
+            if (amount > 0) {
+                const [delJournal] = await connection.execute(`
+                    INSERT INTO gl_journals (entry_date, description, module_source, total_amount, CB) 
+                    VALUES (CURDATE(), 'Operating Expense Reversal (Deleted)', 'EXPENSE_ADJUSTMENT', ?, ?)
+                `, [amount, auditUser]);
+                const delJournalId = delJournal.insertId;
+
+                const { expAccId, creditAccId } = await resolveExpenseGlAccounts(
+                    connection,
+                    Boolean(transaction.AccountID),
+                    transaction.AccountID
+                );
+
+                if (expAccId && creditAccId) {
+                    // Reversal: Debit Cash/Bank, Credit Expense (6000)
+                    await connection.execute(`INSERT INTO gl_journal_lines (journal_id, account_id, debit, credit) VALUES (?, ?, ?, 0)`, [delJournalId, creditAccId, amount]);
+                    await connection.execute(`INSERT INTO gl_journal_lines (journal_id, account_id, debit, credit) VALUES (?, ?, 0, ?)`, [delJournalId, expAccId, amount]);
+                }
+            }
 
             await connection.commit();
             connection.release();

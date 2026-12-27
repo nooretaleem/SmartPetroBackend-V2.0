@@ -47,7 +47,7 @@ exports.getFuelRates = async (req, res) => {
             params.push(effectiveDate);
         }
 
-        query += ' ORDER BY fr.effective_date DESC, ft.name';
+        query += ' ORDER BY fr.effective_date DESC, fr.id DESC, ft.name';
 
         const [rows] = await db.execute(query, params);
         res.json(rows);
@@ -81,8 +81,9 @@ exports.getCurrentFuelRate = async (req, res) => {
             FROM fuel_rates fr
             LEFT JOIN fuel_types ft ON fr.fuel_type_id = ft.id
             WHERE fr.fuel_type_id = ? 
+            AND fr.Active = 1
             AND fr.effective_date <= ?
-            ORDER BY fr.effective_date DESC
+            ORDER BY fr.effective_date DESC, fr.id DESC
             LIMIT 1
         `;
         const [rows] = await db.execute(query, [fuelTypeId, date]);

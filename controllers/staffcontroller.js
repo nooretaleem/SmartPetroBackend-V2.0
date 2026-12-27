@@ -9,6 +9,7 @@ exports.getStaff = async (req, res) => {
                    s.joiningDate, s.user_id,
                     s.pump_id AS pump_id,
                    s.cnic, s.salary,
+                   COALESCE((SELECT SUM(sas.credit) - SUM(sas.debit) FROM staff_advance_salary sas WHERE sas.staff_id = s.id AND sas.Active = 1), 0) AS net_advance,
                    s.cd, s.md, s.CB, s.MB, s.Active
             FROM staff s
 
@@ -319,7 +320,9 @@ exports.getStaffAdvanceHistory = async (req, res) => {
         let query = `SELECT sas.id, sas.staff_id, sas.pump_id, s.name AS staff_name, sas.credit, sas.debit, sas.reason, sas.CB, sas.MB, sas.cd, sas.md
              FROM staff_advance_salary sas
              INNER JOIN staff s ON s.id = sas.staff_id
-             WHERE sas.staff_id = ? AND sas.Active = 1`;
+             WHERE sas.staff_id = ? AND sas.Active = 1
+             AND MONTH(sas.cd) = MONTH(CURRENT_DATE())
+             AND YEAR(sas.cd) = YEAR(CURRENT_DATE())`;
         const params = [staffId];
 
         if (startDate) {
@@ -519,5 +522,295 @@ exports.deleteStaff = async (req, res) => {
     } catch (err) {
         console.error('Error deleting staff:', err);
         res.status(500).json({ message: 'Server Error', error: err.message });
+    }
+};
+
+
+const round2 = (v) => Math.round((Number(v || 0) + Number.EPSILON) * 100) / 100;
+
+const recentStaffPayKeys = new Map();
+function acquireStaffPayKey(key) {
+    if (!key) return true;
+    const now = Date.now();
+    for (const [k, ts] of recentStaffPayKeys.entries()) {
+        if (now - ts > 60000) recentStaffPayKeys.delete(k);
+    }
+    if (recentStaffPayKeys.has(key)) return false;
+    recentStaffPayKeys.set(key, now);
+    return true;
+}
+
+async function ensureGlAccount(connection, code, name, type, group, normalBalance) {
+    const [rows] = await connection.execute(
+        `SELECT id FROM gl_accounts WHERE account_code = ? LIMIT 1`,
+        [code]
+    );
+    if (rows.length > 0) return Number(rows[0].id);
+    const [res] = await connection.execute(
+        `INSERT INTO gl_accounts (account_code, account_name, account_type, statement_group, normal_balance, active)
+         VALUES (?, ?, ?, ?, ?, 1)`,
+        [code, name, type, group, normalBalance]
+    );
+    return Number(res.insertId);
+}
+
+async function assertGlBalanced(connection) {
+    const [bad] = await connection.execute(
+        `SELECT j.id,
+                ROUND(COALESCE(SUM(l.debit), 0), 2) AS total_debit,
+                ROUND(COALESCE(SUM(l.credit), 0), 2) AS total_credit
+         FROM gl_journals j
+         LEFT JOIN gl_journal_lines l ON l.journal_id = j.id
+         WHERE j.status = 'POSTED'
+         GROUP BY j.id
+         HAVING ABS(COALESCE(SUM(l.debit), 0) - COALESCE(SUM(l.credit), 0)) > 0.01
+         LIMIT 1`
+    );
+    if (bad.length > 0) {
+        throw new Error(
+            `GL balance check failed on journal #${bad[0].id} (Dr ${bad[0].total_debit} != Cr ${bad[0].total_credit}). Transaction rolled back.`
+        );
+    }
+}
+
+async function ensureStaffOpeningAdvanceAuditTable(connection) {
+    await connection.execute(`
+        CREATE TABLE IF NOT EXISTS staff_opening_advance_audit (
+            id INT AUTO_INCREMENT PRIMARY KEY,
+            staff_id INT NOT NULL,
+            staff_name VARCHAR(150) NULL,
+            amount DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+            as_of_date DATE NOT NULL,
+            pump_id INT NULL,
+            reason VARCHAR(500) NOT NULL,
+            gl_journal_id INT NULL,
+            changed_by VARCHAR(100) NOT NULL,
+            changed_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            INDEX idx_soaa_staff (staff_id, changed_at)
+        )
+    `);
+}
+
+// POST /api/staff/:id/opening-advance
+exports.postOpeningAdvance = async (req, res) => {
+    let connection;
+    const idempotencyKey = String(req.body?.idempotency_key || '').trim();
+    if (idempotencyKey && !acquireStaffPayKey(idempotencyKey)) {
+        return res.status(409).json({ success: false, message: 'Duplicate request ignored.' });
+    }
+    try {
+        const staffId = parseInt(req.params.id || req.body?.staff_id, 10);
+        const amount = round2(req.body?.amount);
+        const asOfDate = String(req.body?.as_of_date || new Date().toISOString().slice(0, 10)).slice(0, 10);
+        const pumpId = req.body?.pump_id ? parseInt(req.body.pump_id, 10) : null;
+        const reason = String(req.body?.reason || '').trim();
+        const changedBy = String(req.body?.CB || req.body?.MB || 'Admin').trim();
+
+        if (!staffId || staffId <= 0) {
+            return res.status(400).json({ success: false, message: 'Valid staff ID is required.' });
+        }
+        if (amount <= 0) {
+            return res.status(400).json({ success: false, message: 'Opening advance amount must be greater than 0.' });
+        }
+        if (!reason) {
+            return res.status(400).json({ success: false, message: 'Reason is required for Opening Advance.' });
+        }
+
+        connection = await db.getConnection();
+        await connection.beginTransaction();
+
+        const [staffRows] = await connection.execute(
+            `SELECT id, name, pump_id FROM staff WHERE id = ? FOR UPDATE`,
+            [staffId]
+        );
+        if (!staffRows.length) {
+            await connection.rollback();
+            return res.status(404).json({ success: false, message: 'Staff member not found.' });
+        }
+        const staff = staffRows[0];
+        const effectivePumpId = pumpId || staff.pump_id || null;
+
+        // 1) Record opening advance in staff_advance_salary (credit increases advance balance; cash_management_id = NULL so today's cash is untouched)
+        const advReason = `Opening Advance (${asOfDate}): ${reason}`.slice(0, 200);
+        await connection.execute(
+            `INSERT INTO staff_advance_salary (staff_id, pump_id, cash_management_id, credit, debit, reason, CB, MB, CD, MD, Active)
+             VALUES (?, ?, NULL, ?, 0, ?, ?, ?, NOW(), NOW(), 1)`,
+            [staffId, effectivePumpId, Math.round(amount), advReason, changedBy, changedBy]
+        );
+
+        // 2) Post balanced GL journal: Dr 1300 Staff Advances / Cr 3000 Opening Balance Equity
+        const staffAdvGlId = await ensureGlAccount(connection, '1300', 'Staff Advances (Receivable)', 'ASSET', 'Current Assets', 'DEBIT');
+        const equityGlId = await ensureGlAccount(connection, '3000', 'Capital / Opening Balance Equity', 'EQUITY', 'Equity', 'CREDIT');
+
+        const [jRes] = await connection.execute(
+            `INSERT INTO gl_journals (entry_date, description, module_source, module_link_id, total_amount, status, CB)
+             VALUES (?, ?, 'STAFF_OPENING_ADVANCE', ?, ?, 'POSTED', ?)`,
+            [asOfDate, `Brought-Forward Staff Advance - ${staff.name} (${reason.slice(0, 100)})`, staffId, amount, changedBy]
+        );
+        const glJournalId = Number(jRes.insertId);
+        await connection.execute(
+            `INSERT INTO gl_journal_lines (journal_id, account_id, debit, credit)
+             VALUES (?, ?, ?, 0), (?, ?, 0, ?)`,
+            [glJournalId, staffAdvGlId, amount, glJournalId, equityGlId, amount]
+        );
+
+        // 3) Audit log
+        await ensureStaffOpeningAdvanceAuditTable(connection);
+        await connection.execute(
+            `INSERT INTO staff_opening_advance_audit (staff_id, staff_name, amount, as_of_date, pump_id, reason, gl_journal_id, changed_by, changed_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, NOW())`,
+            [staffId, staff.name, amount, asOfDate, effectivePumpId, reason, glJournalId, changedBy]
+        );
+
+        await assertGlBalanced(connection);
+        await connection.commit();
+
+        return res.status(200).json({
+            success: true,
+            message: 'Brought-forward opening advance recorded and GL balanced.',
+            staffId,
+            amount,
+            glJournalId
+        });
+    } catch (err) {
+        if (connection) {
+            try { await connection.rollback(); } catch (_) {}
+        }
+        console.error('postOpeningAdvance error:', err);
+        return res.status(500).json({ success: false, message: err.message || 'Failed to record opening advance.' });
+    } finally {
+        if (connection) connection.release();
+    }
+};
+
+// POST /api/staff/:id/pay-salary
+exports.payStaffSalary = async (req, res) => {
+    let connection;
+    const idempotencyKey = String(req.body?.idempotency_key || '').trim();
+    if (idempotencyKey && !acquireStaffPayKey(idempotencyKey)) {
+        return res.status(409).json({ success: false, message: 'Duplicate salary payout request ignored.' });
+    }
+    try {
+        const staffId = parseInt(req.params.id || req.body?.staff_id, 10);
+        const grossSalary = round2(req.body?.gross_salary ?? req.body?.salary);
+        const advanceDeduction = round2(req.body?.advance_deduction ?? 0);
+        const paymentMode = String(req.body?.payment_mode || 'CASH').trim().toUpperCase();
+        const bankAccountId = req.body?.bank_account_id ? parseInt(req.body.bank_account_id, 10) : null;
+        const payDate = String(req.body?.pay_date || new Date().toISOString().slice(0, 10)).slice(0, 10);
+        const payMonth = String(req.body?.pay_month || payDate.slice(0, 7)).trim();
+        const notes = String(req.body?.notes || '').trim();
+        const paidBy = String(req.body?.CB || req.body?.MB || 'Admin').trim();
+
+        if (!staffId || staffId <= 0) {
+            return res.status(400).json({ success: false, message: 'Valid staff ID is required.' });
+        }
+        if (grossSalary <= 0) {
+            return res.status(400).json({ success: false, message: 'Gross salary must be greater than 0.' });
+        }
+        if (advanceDeduction < 0 || advanceDeduction > grossSalary) {
+            return res.status(400).json({ success: false, message: 'Advance deduction must be between 0 and gross salary.' });
+        }
+        const netCashPaid = round2(grossSalary - advanceDeduction);
+        if (netCashPaid > 0 && paymentMode === 'BANK' && !bankAccountId) {
+            return res.status(400).json({ success: false, message: 'Please select a bank account for Bank salary payout.' });
+        }
+
+        connection = await db.getConnection();
+        await connection.beginTransaction();
+
+        const [staffRows] = await connection.execute(
+            `SELECT id, name, pump_id, salary FROM staff WHERE id = ? FOR UPDATE`,
+            [staffId]
+        );
+        if (!staffRows.length) {
+            await connection.rollback();
+            return res.status(404).json({ success: false, message: 'Staff member not found.' });
+        }
+        const staff = staffRows[0];
+
+        // 1) GL Accounts
+        const salaryExpGlId = await ensureGlAccount(connection, '5200', 'Salaries Expense', 'EXPENSE', 'Operating Expenses', 'DEBIT');
+        const staffAdvGlId = await ensureGlAccount(connection, '1300', 'Staff Advances (Receivable)', 'ASSET', 'Current Assets', 'DEBIT');
+        const cashGlId = await ensureGlAccount(connection, '1000', 'Cash in Hand', 'ASSET', 'Current Assets', 'DEBIT');
+        const bankGlId = await ensureGlAccount(connection, '1010', 'Cash at Bank', 'ASSET', 'Current Assets', 'DEBIT');
+
+        const desc = `Salary Payout (${payMonth}) - ${staff.name}${notes ? ' — ' + notes.slice(0, 80) : ''}`;
+        const [jRes] = await connection.execute(
+            `INSERT INTO gl_journals (entry_date, description, module_source, module_link_id, total_amount, status, CB)
+             VALUES (?, ?, 'STAFF_SALARY_PAYOUT', ?, ?, 'POSTED', ?)`,
+            [payDate, desc, staffId, grossSalary, paidBy]
+        );
+        const glJournalId = Number(jRes.insertId);
+
+        // Dr Salaries Expense (full gross salary)
+        await connection.execute(
+            `INSERT INTO gl_journal_lines (journal_id, account_id, debit, credit) VALUES (?, ?, ?, 0)`,
+            [glJournalId, salaryExpGlId, grossSalary]
+        );
+
+        // Cr Staff Advances (advance deduction settled)
+        if (advanceDeduction > 0) {
+            await connection.execute(
+                `INSERT INTO gl_journal_lines (journal_id, account_id, debit, credit) VALUES (?, ?, 0, ?)`,
+                [glJournalId, staffAdvGlId, advanceDeduction]
+            );
+            // Record settlement debit in staff_advance_salary so net advance balance decreases
+            await connection.execute(
+                `INSERT INTO staff_advance_salary (staff_id, pump_id, cash_management_id, credit, debit, reason, CB, MB, CD, MD, Active)
+                 VALUES (?, ?, NULL, 0, ?, ?, ?, ?, NOW(), NOW(), 1)`,
+                [staffId, staff.pump_id || null, Math.round(advanceDeduction), `Salary Deduction (${payMonth})`, paidBy, paidBy]
+            );
+        }
+
+        // Cr Cash / Bank (net cash payable)
+        if (netCashPaid > 0) {
+            const payGlId = paymentMode === 'BANK' ? bankGlId : cashGlId;
+            await connection.execute(
+                `INSERT INTO gl_journal_lines (journal_id, account_id, debit, credit) VALUES (?, ?, 0, ?)`,
+                [glJournalId, payGlId, netCashPaid]
+            );
+
+            if (paymentMode === 'BANK' && bankAccountId) {
+                const [accRows] = await connection.execute(
+                    `SELECT ID, Balance FROM accounts WHERE ID = ? FOR UPDATE`,
+                    [bankAccountId]
+                );
+                if (!accRows.length) {
+                    await connection.rollback();
+                    return res.status(404).json({ success: false, message: 'Selected bank account not found.' });
+                }
+                const newBal = round2(Number(accRows[0].Balance || 0) - netCashPaid);
+                await connection.execute(
+                    `UPDATE accounts SET Balance = ?, MD = NOW() WHERE ID = ?`,
+                    [newBal, bankAccountId]
+                );
+                await connection.execute(
+                    `INSERT INTO transactions (AccountID, Date, Description, Credit, Debit, Balance, Mode, CB, CD, Active)
+                     VALUES (?, ?, ?, 0, ?, ?, 'Bank Transfer', ?, NOW(), 1)`,
+                    [bankAccountId, payDate, desc.slice(0, 200), netCashPaid, newBal, paidBy]
+                );
+            }
+        }
+
+        await assertGlBalanced(connection);
+        await connection.commit();
+
+        return res.status(200).json({
+            success: true,
+            message: `Salary paid for ${staff.name} (Gross PKR ${grossSalary}, Advance Deducted PKR ${advanceDeduction}, Net Paid PKR ${netCashPaid}).`,
+            staffId,
+            grossSalary,
+            advanceDeduction,
+            netCashPaid,
+            glJournalId
+        });
+    } catch (err) {
+        if (connection) {
+            try { await connection.rollback(); } catch (_) {}
+        }
+        console.error('payStaffSalary error:', err);
+        return res.status(500).json({ success: false, message: err.message || 'Failed to process salary payout.' });
+    } finally {
+        if (connection) connection.release();
     }
 };

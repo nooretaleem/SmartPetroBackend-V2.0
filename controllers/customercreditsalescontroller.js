@@ -205,9 +205,10 @@ exports.getLocalCustomersRecoveryHistory = async (req, res) => {
             return res.status(400).json({ message: 'Customer ID is required' });
         }
         const [rows] = await db.execute(
-            `SELECT amount,recovery_date,payment_mode,CD
+            `SELECT id, id AS recovery_id, amount, recovery_date, payment_mode, CD
              FROM fuel_station_customer_recoveries
-             WHERE customer_id = ? AND Active = 1`,
+             WHERE customer_id = ? AND Active = 1
+             ORDER BY recovery_date DESC, id DESC`,
             [customerId]
         );
         res.json(rows);
@@ -259,63 +260,50 @@ exports.getCustomerCreditDue = async (req, res) => {
         }
 
         if (fuel_station_customer_id) {
-            // 1. Previous dues
-            const [fs_previousDuesRows] = await db.execute(
-                `SELECT COALESCE(previous_dues, 0) AS previous_dues
-         FROM fuel_station_customer
-         WHERE customer_id = ? AND Active = 1`,
+            const [fsPrevRows] = await db.execute(
+                `SELECT COALESCE(Previous_Dues, 0) AS previous_dues
+                 FROM fuel_station_customer
+                 WHERE customer_id = ? AND Active = 1
+                 LIMIT 1`,
                 [fuel_station_customer_id]
             );
+            const previousDues = Math.round(((parseFloat(fsPrevRows?.[0]?.previous_dues || 0) || 0)) * 100) / 100;
 
-            const previousDues = parseFloat(fs_previousDuesRows?.[0]?.previous_dues || 0);
-
-            // 2. Credit sales total
-            const [creditRows] = await db.execute(
-                `SELECT COALESCE(SUM(total_amount), 0) AS credit_total
-         FROM credit_sales
-         WHERE fuel_station_customer_id = ? AND Active = 1`,
+            const [ledgerRows] = await db.execute(
+                `SELECT
+                    COUNT(*) AS row_count,
+                    COALESCE(SUM(debit), 0) AS total_debit,
+                    COALESCE(SUM(credit), 0) AS total_credit
+                 FROM customer_ledger
+                 WHERE customer_id = ? AND Active = 1`,
                 [fuel_station_customer_id]
             );
-            const creditTotal = parseFloat(creditRows?.[0]?.credit_total || 0);
+            const rowCount = Number(ledgerRows?.[0]?.row_count || 0) || 0;
+            const totalDebit = Math.round(((parseFloat(ledgerRows?.[0]?.total_debit || 0) || 0)) * 100) / 100;
+            const totalCredit = Math.round(((parseFloat(ledgerRows?.[0]?.total_credit || 0) || 0)) * 100) / 100;
 
-            // 3. Payments / recoveries
-            const [paymentRows] = await db.execute(
-                `SELECT COALESCE(SUM(Amount), 0) AS paid_total
-         FROM recoveries
-         WHERE ClientID = ? AND Active = 1`,
-                [fuel_station_customer_id]
-            );
-
-            const paidTotal = parseFloat(paymentRows?.[0]?.paid_total || 0);
-
-
-            // 4. Final calculation
-            const fuelStationDue =
-                previousDues + creditTotal - paidTotal;
+            const netBalance = rowCount > 0
+                ? Math.round((previousDues + totalDebit - totalCredit) * 100) / 100
+                : previousDues;
+            const fuelStationDue = Math.round(Math.max(0, netBalance) * 100) / 100;
+            const advanceBalance = Math.round(Math.max(0, -netBalance) * 100) / 100;
 
             return res.json({
-                total_due: Math.max(0, fuelStationDue),
-                fuel_station_due: Math.max(0, fuelStationDue),
-                trip_due: 0
+                total_due: fuelStationDue,
+                remaining_amount: fuelStationDue,
+                fuel_station_due: fuelStationDue,
+                trip_due: 0,
+                advance_balance: advanceBalance,
+                net_balance: netBalance
             });
-            /*  const [ledgerRows] = await db.execute(
-                 `SELECT balance
-                  FROM customer_ledger
-                  WHERE customer_id = ? AND Active = 1
-                  ORDER BY id DESC
-                  LIMIT 1`,
-                 [fuel_station_customer_id]
-             );
-             const fuelStationDue = ledgerRows && ledgerRows[0]
-                 ? Math.max(0, parseFloat(ledgerRows[0].balance) || 0)
-                 : 0;
- 
-             return res.json({ total_due: fuelStationDue, fuel_station_due: fuelStationDue, trip_due: 0 }); */
         } else {
             // 1) Trip due from POL sales formula used in customers list
             //    trip_due = Previous_Dues + max(0, total_sales - max(0, total_recoveries - Previous_Dues))
             const [tripRows] = await db.execute(
                 `SELECT
+                    COALESCE(c.Previous_Dues, 0) AS previous_dues,
+                    COALESCE(sales.total_amount, 0) AS pol_sales,
+                    COALESCE(recoveries.total_paid, 0) AS trip_recoveries,
                     (
                         COALESCE(c.Previous_Dues, 0) +
                         GREATEST(0,
@@ -340,24 +328,52 @@ exports.getCustomerCreditDue = async (req, res) => {
                 [ws_customer_id]
             );
 
-            // 2) Fuel-station due from supplier credit sales
+            // 2. Fuel-station credit sales total
             const [creditRows] = await db.execute(
-                `SELECT COALESCE(SUM(remaining_amount), 0) AS fuel_station_due
+                `SELECT COALESCE(SUM(total_amount), 0) AS fuel_station_sales
                  FROM credit_sales
-                 WHERE ws_customer_id = ? AND Active = 1 AND remaining_amount > 0`,
+                 WHERE ws_customer_id = ? AND Active = 1`,
                 [ws_customer_id]
             );
 
+            // 3. Fuel-station recoveries total
+            const [recoveriesRows] = await db.execute(
+                `SELECT COALESCE(SUM(amount), 0) AS fuel_station_recoveries
+                 FROM fuel_station_customer_recoveries
+                 WHERE ws_customer_id = ? AND Active = 1`,
+                [ws_customer_id]
+            );
 
-            const tripDue = tripRows && tripRows[0] ? parseFloat(tripRows[0].trip_due) || 0 : 0;
-            const fuelStationDue = creditRows && creditRows[0] ? parseFloat(creditRows[0].fuel_station_due) || 0 : 0;
-            const totalDue = tripDue + fuelStationDue;
-            return res.json({ total_due: totalDue, trip_due: tripDue, fuel_station_due: fuelStationDue });
+            const tripRow = tripRows && tripRows[0] ? tripRows[0] : null;
+            const prevDues = parseFloat(tripRow?.previous_dues || 0) || 0;
+            const polSales = parseFloat(tripRow?.pol_sales || 0) || 0;
+            const tripRecoveries = parseFloat(tripRow?.trip_recoveries || 0) || 0;
+            const tripDue = Math.round(Math.max(0, parseFloat(tripRow?.trip_due || 0) || 0) * 100) / 100;
+            const tripAdvance = Math.round(Math.max(0, tripRecoveries - (prevDues + polSales)) * 100) / 100;
+
+            const fuelStationSales = parseFloat(creditRows?.[0]?.fuel_station_sales || 0) || 0;
+            const fuelStationRecoveries = parseFloat(recoveriesRows?.[0]?.fuel_station_recoveries || 0) || 0;
+            const fuelStationNet = Math.round((fuelStationSales - fuelStationRecoveries) * 100) / 100;
+            const fuelStationDue = Math.round(Math.max(0, fuelStationNet) * 100) / 100;
+            const fuelStationAdvance = Math.round(Math.max(0, -fuelStationNet) * 100) / 100;
+
+            const totalDue = Math.round((tripDue + fuelStationDue) * 100) / 100;
+            const advanceBalance = Math.round((tripAdvance + fuelStationAdvance) * 100) / 100;
+            const netBalance = Math.round((totalDue - advanceBalance) * 100) / 100;
+
+            return res.json({
+                total_due: totalDue,
+                remaining_amount: totalDue,
+                trip_due: tripDue,
+                fuel_station_due: fuelStationDue,
+                advance_balance: advanceBalance,
+                net_balance: netBalance
+            });
         }
     } catch (err) {
         console.error('Error fetching customer credit due:', err);
         if (err.code === 'ER_NO_SUCH_TABLE') {
-            res.json({ total_due: 0, trip_due: 0, fuel_station_due: 0 });
+            res.json({ total_due: 0, remaining_amount: 0, trip_due: 0, fuel_station_due: 0, advance_balance: 0, net_balance: 0 });
         } else {
             res.status(500).json({ message: 'Server Error', error: err.message });
         }
@@ -510,6 +526,193 @@ exports.addCustomerCreditSale = async (req, res) => {
             connection.release();
         }
         console.error('Error adding customer credit sale:', err);
+        res.status(500).json({ message: 'Server Error', error: err.message });
+    }
+};
+
+// Get unified chronological ledger for a customer (read-only, no DDL)
+exports.getUnifiedCustomerLedger = async (req, res) => {
+    try {
+        const customerId = Number(req.params.customerId || req.query.customerId || req.query.customer_id);
+        if (!customerId || Number.isNaN(customerId)) {
+            return res.status(400).json({ message: 'Valid customerId is required' });
+        }
+
+        const startDate = req.query.startDate ? normalizeSaleDate(String(req.query.startDate)) : '';
+        const endDate = req.query.endDate ? normalizeSaleDate(String(req.query.endDate)) : '';
+        const pumpId = req.query.pumpId ? Number(req.query.pumpId) : null;
+        const round2 = (v) => Math.round((Number(v || 0) + Number.EPSILON) * 100) / 100;
+
+        // 1. Load customer metadata & Previous_Dues
+        const [custRows] = await db.execute(
+            `SELECT customer_id, customer_name, phone_number, customer_type, COALESCE(Previous_Dues, 0) AS Previous_Dues
+             FROM fuel_station_customer
+             WHERE customer_id = ?
+             LIMIT 1`,
+            [customerId]
+        );
+        if (!custRows.length) {
+            return res.status(404).json({ message: 'Customer not found' });
+        }
+        const customer = custRows[0];
+        const previousDues = round2(customer.Previous_Dues || 0);
+
+        // 2. Load active credit sales (Fuel Purchases)
+        let salesSql = `
+            SELECT
+                cs.id,
+                DATE_FORMAT(COALESCE(dse.entry_date, cs.cd), '%Y-%m-%d') AS entry_date,
+                cs.fuel_type,
+                COALESCE(cs.quantity_liters, 0) AS quantity,
+                COALESCE(cs.rate_per_liter, 0) AS rate,
+                COALESCE(cs.total_amount, 0) AS amount,
+                cs.notes,
+                dse.pump_id,
+                pp.name AS station_name
+            FROM credit_sales cs
+            LEFT JOIN daily_sales_entries dse ON cs.daily_entry_id = dse.id
+            LEFT JOIN petrol_pumps pp ON dse.pump_id = pp.id
+            WHERE cs.fuel_station_customer_id = ? AND cs.Active = 1
+        `;
+        const salesParams = [customerId];
+        if (pumpId && !Number.isNaN(pumpId)) {
+            salesSql += ` AND (dse.pump_id = ? OR dse.pump_id IS NULL)`;
+            salesParams.push(pumpId);
+        }
+        salesSql += ` ORDER BY COALESCE(dse.entry_date, cs.cd) ASC, cs.id ASC`;
+        const [salesRows] = await db.execute(salesSql, salesParams);
+
+        // 3. Load active payments / recoveries
+        let recRows = [];
+        try {
+            const [rRows] = await db.execute(
+                `SELECT
+                    id,
+                    DATE_FORMAT(COALESCE(recovery_date, CD), '%Y-%m-%d') AS entry_date,
+                    COALESCE(amount, 0) AS amount,
+                    payment_mode
+                 FROM fuel_station_customer_recoveries
+                 WHERE customer_id = ? AND Active = 1
+                 ORDER BY COALESCE(recovery_date, CD) ASC, id ASC`,
+                [customerId]
+            );
+            recRows = rRows;
+        } catch (err) {
+            if (err.code !== 'ER_NO_SUCH_TABLE') throw err;
+        }
+
+        // 4. Merge into chronological events
+        const events = [];
+        for (const s of salesRows) {
+            const qty = round2(s.quantity);
+            const rate = round2(s.rate);
+            const amt = round2(s.amount);
+            const descParts = [
+                `${s.fuel_type || 'Fuel'} (${qty.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} L @ ${rate.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })})`
+            ];
+            if (s.notes && String(s.notes).trim()) {
+                descParts.push(String(s.notes).trim());
+            }
+            events.push({
+                date: s.entry_date || '',
+                sortOrder: 1,
+                refId: Number(s.id),
+                voucherNo: `CS-${s.id}`,
+                type: 'FUEL_SALE',
+                description: descParts.join(' — '),
+                debit: amt,
+                credit: 0
+            });
+        }
+
+        for (const r of recRows) {
+            const amt = round2(r.amount);
+            events.push({
+                date: r.entry_date || '',
+                sortOrder: 2,
+                refId: Number(r.id),
+                voucherNo: `REC-${r.id}`,
+                type: 'PAYMENT',
+                description: `Payment Received (${r.payment_mode || 'Cash'})`,
+                debit: 0,
+                credit: amt
+            });
+        }
+
+        events.sort((a, b) => {
+            if (a.date !== b.date) return a.date.localeCompare(b.date);
+            if (a.sortOrder !== b.sortOrder) return a.sortOrder - b.sortOrder;
+            return a.refId - b.refId;
+        });
+
+        // 5. Compute opening balance (Previous_Dues + pre-startDate net) and period rows
+        let openingBalance = previousDues;
+        const periodEvents = [];
+
+        for (const ev of events) {
+            if (startDate && ev.date && ev.date < startDate) {
+                openingBalance = round2(openingBalance + ev.debit - ev.credit);
+                continue;
+            }
+            if (endDate && ev.date && ev.date > endDate) {
+                continue;
+            }
+            periodEvents.push(ev);
+        }
+
+        const rows = [];
+        let runningBalance = openingBalance;
+        let totalDebit = 0;
+        let totalCredit = 0;
+
+        rows.push({
+            date: startDate || (periodEvents.length ? periodEvents[0].date : ''),
+            voucherNo: '—',
+            type: 'OPENING',
+            description: startDate ? 'Opening Balance Brought Forward' : 'Opening / Previous Dues',
+            debit: 0,
+            credit: 0,
+            runningBalance
+        });
+
+        for (const ev of periodEvents) {
+            totalDebit = round2(totalDebit + ev.debit);
+            totalCredit = round2(totalCredit + ev.credit);
+            runningBalance = round2(runningBalance + ev.debit - ev.credit);
+            rows.push({
+                date: ev.date,
+                voucherNo: ev.voucherNo,
+                type: ev.type,
+                description: ev.description,
+                debit: ev.debit,
+                credit: ev.credit,
+                runningBalance
+            });
+        }
+
+        res.json({
+            customer: {
+                id: customer.customer_id,
+                name: customer.customer_name,
+                phone: customer.phone_number,
+                type: customer.customer_type,
+                previousDues
+            },
+            filters: {
+                startDate: startDate || null,
+                endDate: endDate || null,
+                pumpId: pumpId || null
+            },
+            openingBalance,
+            rows,
+            totals: {
+                totalDebit,
+                totalCredit,
+                closingBalance: runningBalance
+            }
+        });
+    } catch (err) {
+        console.error('Error fetching unified customer ledger:', err);
         res.status(500).json({ message: 'Server Error', error: err.message });
     }
 };

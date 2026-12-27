@@ -1,5 +1,10 @@
 const db = require('../models/db');
 const bcrypt = require("bcrypt");
+const {
+    ensureSidebarModulesSynced,
+    executeModulesQueryWithSortFallback,
+    formatModuleRow
+} = require('../helpers/sidebarModulesSync');
 
 
 exports.getUsers = async (req, res) => {
@@ -40,40 +45,57 @@ exports.getRoles = async (req, res) => {
     }
 };
 
+exports.ensureSidebarModulesSynced = ensureSidebarModulesSynced;
+
 exports.getModules = async (req, res) => {
-
     try {
-        const [rows] = await db.execute('SELECT id,name from modules');
+        await ensureSidebarModulesSynced(db);
 
-        const roles = rows.map(row => ({
-            id: row.id,
-            name: row.name,
+        const primarySql =
+            'SELECT m.id, m.name, m.link, m.imagesrc, m.sort_order, COALESCE(m.show_in_sidebar, 1) AS show_in_sidebar' +
+            ' FROM modules m' +
+            ' ORDER BY COALESCE(m.sort_order, 999) ASC, m.id ASC';
 
-        }));
-        res.status(200).json(roles);
+        const fallbackSql =
+            'SELECT m.id, m.name, m.link, m.imagesrc, 999 AS sort_order, 1 AS show_in_sidebar' +
+            ' FROM modules m' +
+            ' ORDER BY m.id ASC';
 
+        const [rows] = await executeModulesQueryWithSortFallback(db, primarySql, fallbackSql);
+        res.status(200).json((rows || []).map(formatModuleRow));
     } catch (err) {
         console.error(err);
         res.status(500).json({ message: err });
     }
 };
 exports.getModulesforRole = async (req, res) => {
-
     const id = req.query.id;
 
+    if (id === undefined || id === null || id === '') {
+        return res.status(400).json({ message: 'Role id is required' });
+    }
+
     try {
-        const [rows] = await db.execute('SELECT modules.id,modules.name from modulesassignment'
-            + ' inner join modules on modules.id=modulesassignment.moduleid'
-            + ' inner join roles on roles.id=modulesassignment.roleid where modulesassignment.roleid=?', [id]);
+        await ensureSidebarModulesSynced(db);
 
-        const roles = rows.map(row => ({
-            id: row.id,
-            name: row.name,
+        const primarySql =
+            'SELECT DISTINCT m.id, m.name, m.link, m.imagesrc, m.sort_order, COALESCE(m.show_in_sidebar, 1) AS show_in_sidebar' +
+            ' FROM modulesassignment ma' +
+            ' INNER JOIN modules m ON m.id = ma.moduleid' +
+            ' INNER JOIN roles r ON r.id = ma.roleid' +
+            ' WHERE ma.roleid = ?' +
+            ' ORDER BY COALESCE(m.sort_order, 999) ASC, m.id ASC';
 
-        }));
+        const fallbackSql =
+            'SELECT DISTINCT m.id, m.name, m.link, m.imagesrc, 999 AS sort_order, 1 AS show_in_sidebar' +
+            ' FROM modulesassignment ma' +
+            ' INNER JOIN modules m ON m.id = ma.moduleid' +
+            ' INNER JOIN roles r ON r.id = ma.roleid' +
+            ' WHERE ma.roleid = ?' +
+            ' ORDER BY m.id ASC';
 
-        res.status(200).json(roles);
-
+        const [rows] = await executeModulesQueryWithSortFallback(db, primarySql, fallbackSql, [id]);
+        res.status(200).json((rows || []).map(formatModuleRow));
     } catch (err) {
         console.error(err);
         res.status(500).json({ message: err });

@@ -138,7 +138,7 @@ exports.updateFuelType = async (req, res) => {
 // Delete fuel type (soft delete - set Active=0)
 exports.deleteFuelType = async (req, res) => {
     try {
-        const id = req.body.id || req.params.id;
+        const id = req.body.id || req.params.id || req.query.id;
         
         if (!id) {
             return res.status(400).json({ message: 'Fuel Type ID is required' });

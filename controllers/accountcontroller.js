@@ -1,4 +1,5 @@
 const db = require('../models/db');
+const { resolveBankGlAccountId } = require('../helpers/glHelper');
 const multer = require('multer');
 const path = require('path');
 const fs = require('fs');
@@ -77,17 +78,29 @@ function resolveAuditUser(req) {
 
 // Get all active accounts (for recovery dropdown - no bankId required)
 exports.getActiveAccounts = async (req, res) => {
+    const buildQuery = (includeGl) => `
+        SELECT a.ID, a.BankID, a.AccountNo, a.AccountTitle, a.Balance,
+               COALESCE(b.Name, '') as bankName,
+               ${includeGl ? 'ga.account_code' : 'NULL'} as gl_account_code
+        FROM accounts a
+        LEFT JOIN bank b ON b.ID = a.BankID
+        ${includeGl ? 'LEFT JOIN gl_accounts ga ON ga.id = a.gl_account_id' : ''}
+        WHERE (a.active = 1 OR a.active IS NULL)
+        ORDER BY b.Name, a.AccountTitle
+    `;
+
     try {
-        const query = `
-            SELECT a.ID, a.BankID, a.AccountNo, a.AccountTitle, a.Balance,
-                   COALESCE(b.Name, '') as bankName
-            FROM accounts a
-            LEFT JOIN bank b ON b.ID = a.BankID AND b.active = 1
-            WHERE a.active = 1
-            ORDER BY b.Name, a.AccountTitle
-        `;
-        const [rows] = await db.execute(query);
-        res.json(rows);
+        try {
+            const [rows] = await db.execute(buildQuery(true));
+            return res.json(rows);
+        } catch (glErr) {
+            // Fallback when accounts.gl_account_id column or gl_accounts table is absent
+            if (glErr.code !== 'ER_BAD_FIELD_ERROR' && glErr.code !== 'ER_NO_SUCH_TABLE') {
+                throw glErr;
+            }
+            const [rows] = await db.execute(buildQuery(false));
+            return res.json(rows);
+        }
     } catch (err) {
         console.error('Error fetching active accounts:', err);
         if (err.code === 'ER_NO_SUCH_TABLE') res.json([]);
@@ -109,6 +122,8 @@ exports.getAccounts = async (req, res) => {
                 a.BankID,
                 a.AccountNo,
                 a.AccountTitle,
+                COALESCE(a.OpeningBalance, ob.opening_amount) AS OpeningBalance,
+                ob.opening_date AS OpeningBalanceDate,
                 a.Balance,
                 a.QrImagePath,
                 a.CD,
@@ -116,9 +131,18 @@ exports.getAccounts = async (req, res) => {
                 a.active,
                 COALESCE(COUNT(t.ID), 0) as transactionCount
             FROM accounts a
+            LEFT JOIN (
+                SELECT gj.module_link_id AS account_id,
+                       MAX(gjl.debit) AS opening_amount,
+                       DATE_FORMAT(MAX(gj.entry_date), '%Y-%m-%d') AS opening_date
+                FROM gl_journals gj
+                INNER JOIN gl_journal_lines gjl ON gjl.journal_id = gj.id AND gjl.debit > 0
+                WHERE gj.module_source = 'OPENING_BANK' AND gj.module_link_id IS NOT NULL
+                GROUP BY gj.module_link_id
+            ) ob ON ob.account_id = a.ID
             LEFT JOIN transactions t ON t.AccountID = a.ID AND t.active = 1
             WHERE a.BankID = ? AND a.active = 1
-            GROUP BY a.ID, a.BankID, a.AccountNo, a.AccountTitle, a.Balance, a.QrImagePath, a.CD, a.MD, a.active
+            GROUP BY a.ID, a.BankID, a.AccountNo, a.AccountTitle, a.OpeningBalance, ob.opening_amount, ob.opening_date, a.Balance, a.QrImagePath, a.CD, a.MD, a.active
             ORDER BY a.ID DESC
         `;
         const [rows] = await db.execute(query, [bankId]);
@@ -191,6 +215,7 @@ exports.getAccount = async (req, res) => {
 
 // Add new account
 exports.addAccount = async (req, res) => {
+    let connection;
     try {
         const auditUser = resolveAuditUser(req);
         const {
@@ -210,9 +235,13 @@ exports.addAccount = async (req, res) => {
             return res.status(400).json({ message: 'Account title is required' });
         }
 
+        connection = await db.getConnection();
+        await connection.beginTransaction();
+
         // Get bank branch to check for duplicates within same bank and branch
-        const [bankRows] = await db.execute('SELECT Branch FROM bank WHERE ID = ? AND active = 1', [BankID]);
+        const [bankRows] = await connection.execute('SELECT Branch FROM bank WHERE ID = ? AND active = 1', [BankID]);
         if (bankRows.length === 0) {
+            await connection.rollback();
             return res.status(404).json({ message: 'Bank not found' });
         }
         const bankBranch = bankRows[0].Branch || null;
@@ -227,7 +256,7 @@ exports.addAccount = async (req, res) => {
               AND a.active = 1
               AND (b.Branch = ? OR (b.Branch IS NULL AND ? IS NULL))
         `;
-        const [duplicateRows] = await db.execute(duplicateCheckQuery, [
+        const [duplicateRows] = await connection.execute(duplicateCheckQuery, [
             BankID,
             AccountNo,
             AccountTitle,
@@ -236,6 +265,7 @@ exports.addAccount = async (req, res) => {
         ]);
 
         if (duplicateRows.length > 0) {
+            await connection.rollback();
             const duplicate = duplicateRows[0];
             if (duplicate.AccountNo === AccountNo && duplicate.AccountTitle === AccountTitle) {
                 return res.status(400).json({
@@ -252,31 +282,91 @@ exports.addAccount = async (req, res) => {
             }
         }
 
+        const initialBalance = parseFloat(Balance) || 0;
+
         const query = `
             INSERT INTO accounts (BankID, AccountNo, AccountTitle, Balance, CB, MB, active) 
             VALUES (?, ?, ?, ?, ?, ?, 1)
         `;
 
-        const [result] = await db.execute(query, [
+        const [result] = await connection.execute(query, [
             BankID,
             AccountNo,
             AccountTitle,
-            Balance || 0,
+            initialBalance,
             auditUser,
             auditUser
         ]);
 
-        res.json({
+        const accountId = result.insertId;
+
+        // GL Integration: Link Bank Account Initial Balance to General Ledger
+        if (initialBalance > 0) {
+            const entryDate = new Date().toISOString().substring(0, 10);
+            const glDescription = `Initial Bank Balance - ${AccountTitle} (${AccountNo})`;
+
+            // 1. Create GL Journal Header
+            const [journal] = await connection.execute(`
+                INSERT INTO gl_journals (entry_date, description, module_source, module_link_id, total_amount, CB) 
+                VALUES (?, ?, 'OPENING_BANK', ?, ?, ?)
+            `, [entryDate, glDescription, accountId, initialBalance, auditUser]);
+            const journalId = journal.insertId;
+
+            // 2. Resolve GL Accounts: 1010 (Main Bank Account) and 3000 (Capital / Opening Balance Equity)
+            const bankAccId = await resolveBankGlAccountId(connection);
+            const [equityAcc] = await connection.execute(`SELECT id FROM gl_accounts WHERE account_code = '3000' LIMIT 1`);
+
+            let equityAccId = equityAcc.length > 0 ? equityAcc[0].id : null;
+
+            if (!equityAccId) {
+                const [newEquity] = await connection.execute(`
+                    INSERT INTO gl_accounts (account_code, account_name, account_type, statement_group, normal_balance) 
+                    VALUES ('3000', 'Capital / Opening Balance Equity', 'EQUITY', 'Equity', 'CREDIT')
+                `);
+                equityAccId = newEquity.insertId;
+            }
+
+            // 3. Insert Journal Lines (Debit Bank 1010, Credit Capital 3000)
+            await connection.execute(`
+                INSERT INTO gl_journal_lines (journal_id, account_id, debit, credit) 
+                VALUES (?, ?, ?, 0)
+            `, [journalId, bankAccId, initialBalance]);
+
+            await connection.execute(`
+                INSERT INTO gl_journal_lines (journal_id, account_id, debit, credit) 
+                VALUES (?, ?, 0, ?)
+            `, [journalId, equityAccId, initialBalance]);
+
+            // Link gl_account_id on accounts table if column exists
+            try {
+                await connection.execute(`UPDATE accounts SET gl_account_id = ? WHERE ID = ?`, [bankAccId, accountId]);
+            } catch (colErr) {
+                // Column gl_account_id might not exist in some environments
+            }
+        }
+
+        await connection.commit();
+
+        return res.json({
             message: 'Account added successfully',
-            id: result.insertId
+            id: accountId
         });
     } catch (err) {
+        if (connection) {
+            try {
+                await connection.rollback();
+            } catch (rbErr) {
+                console.error('Rollback error:', rbErr);
+            }
+        }
         console.error('Error adding account:', err);
         if (err.code === 'ER_NO_SUCH_TABLE') {
-            res.status(500).json({ message: 'accounts table does not exist. Please create the table first.' });
+            return res.status(500).json({ message: 'accounts table does not exist. Please create the table first.' });
         } else {
-            res.status(500).json({ message: 'Server Error', error: err.message });
+            return res.status(500).json({ message: 'Server Error', error: err.message });
         }
+    } finally {
+        if (connection) connection.release();
     }
 };
 

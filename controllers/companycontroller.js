@@ -6,7 +6,7 @@ function resolveAuditUser(req) {
 }
 
 // Get all companies (only active ones)
-exports.getCompanies = async (req, res) => {
+exports.getCompanies_old = async (req, res) => {
     try {
         const query = `
             SELECT 
@@ -32,6 +32,48 @@ exports.getCompanies = async (req, res) => {
     }
 };
 
+exports.getCompanies = async (req, res) => {
+    let connection;
+
+    try {
+        connection = await db.getConnection();
+
+        const [rows] = await connection.execute(`
+      SELECT 
+        id,
+        name,
+        CD,
+        CB,
+        MD,
+        active
+      FROM company
+      WHERE active = 1
+      ORDER BY name ASC
+    `);
+
+        return res.status(200).json(rows || []);
+
+    } catch (err) {
+        console.error('Error fetching companies:', err);
+
+        if (err.code === 'ER_NO_SUCH_TABLE') {
+            return res.status(200).json([]);
+        }
+
+        return res.status(500).json({
+            message: 'Server Error',
+            error: process.env.NODE_ENV === 'development' ? err.message : undefined
+        });
+    } finally {
+        if (connection) {
+            try {
+                connection.release();
+            } catch (releaseErr) {
+                console.error('Error releasing connection:', releaseErr.message);
+            }
+        }
+    }
+};
 // Get single company by ID
 exports.getCompany = async (req, res) => {
     try {
