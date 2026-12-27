@@ -1,0 +1,7 @@
+# backend/.gitignore
+.env
+config/config.json
+backup/
+*.sql
+*.sql.gz
+node_modules/

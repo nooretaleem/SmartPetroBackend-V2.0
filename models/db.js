@@ -1,0 +1,109 @@
+const mysql = require('mysql2');
+const fs = require('fs');
+const path = require('path');
+//const config = require('../config/config.json');
+const config = require('../config/config');
+
+const isVercel = process.env.VERCEL === '1' || !!process.env.VERCEL_ENV;
+const globalPoolKey = '__polMysqlPoolPromise';
+const globalPoolLogKey = '__polMysqlPoolLogged';
+
+// Create a pool to handle database connections
+const poolConfig = {
+  host: config.host,
+  user: config.user,
+  password: config.password,
+  database: config.database,
+  port: config.port || 3306,
+  waitForConnections: config.waitForConnections !== undefined ? config.waitForConnections : true,
+  connectionLimit: config.connectionLimit || 10,
+  queueLimit: config.queueLimit || 0,
+  connectTimeout: config.connectTimeout || 60000,
+  namedPlaceholders: true,
+};
+
+//console.log(poolConfig);
+// Vercel runs many isolated invocations; smaller per-instance pools reduce total DB pressure.
+if (isVercel) {
+  poolConfig.connectionLimit = Math.min(poolConfig.connectionLimit || 10, 4);
+}
+
+// Add SSL configuration if specified (required for Aiven cloud databases)
+if (config.ssl) {
+  const sslConfig = {
+    rejectUnauthorized: false // Default to false, will be set to true if certificate is provided
+  };
+
+  // If CA certificate path is provided, read and use it
+  if (config.sslCa) {
+    try {
+      const caPath = path.isAbsolute(config.sslCa)
+        ? config.sslCa
+        : path.join(__dirname, '..', config.sslCa);
+
+      if (fs.existsSync(caPath)) {
+        sslConfig.ca = fs.readFileSync(caPath);
+        sslConfig.rejectUnauthorized = true; // Verify certificate when CA is provided
+        console.log('✅ SSL CA Certificate loaded from:', caPath);
+      } else {
+        console.warn('⚠️  SSL CA Certificate file not found at:', caPath);
+      }
+    } catch (err) {
+      console.error('❌ Error reading SSL CA certificate:', err.message);
+    }
+  }
+
+  // If client certificate is provided (optional, usually not needed for Aiven)
+  if (config.sslCert) {
+    try {
+      const certPath = path.isAbsolute(config.sslCert)
+        ? config.sslCert
+        : path.join(__dirname, '..', config.sslCert);
+
+      if (fs.existsSync(certPath)) {
+        sslConfig.cert = fs.readFileSync(certPath);
+        console.log('✅ SSL Client Certificate loaded from:', certPath);
+      } else {
+        console.warn('⚠️  SSL Client Certificate file not found at:', certPath);
+      }
+    } catch (err) {
+      console.error('❌ Error reading SSL Client certificate:', err.message);
+    }
+  }
+
+  // If client key is provided (optional, usually not needed for Aiven)
+  if (config.sslKey) {
+    try {
+      const keyPath = path.isAbsolute(config.sslKey)
+        ? config.sslKey
+        : path.join(__dirname, '..', config.sslKey);
+
+      if (fs.existsSync(keyPath)) {
+        sslConfig.key = fs.readFileSync(keyPath);
+        console.log('✅ SSL Client Key loaded from:', keyPath);
+      } else {
+        console.warn('⚠️  SSL Client Key file not found at:', keyPath);
+      }
+    } catch (err) {
+      console.error('❌ Error reading SSL Client key:', err.message);
+    }
+  }
+
+  poolConfig.ssl = sslConfig;
+}
+if (!globalThis[globalPoolKey]) {
+  const pool = mysql.createPool(poolConfig);
+  globalThis[globalPoolKey] = pool.promise();
+}
+
+if (!globalThis[globalPoolLogKey]) {
+  console.log('✅ Database Pool Initialized');
+  console.log('   Host:', config.host);
+  console.log('   User:', config.user);
+  console.log('   Database:', config.database);
+  console.log('   Connection Limit:', poolConfig.connectionLimit);
+  console.log('   Environment:', isVercel ? 'Vercel' : 'Node Server');
+  globalThis[globalPoolLogKey] = true;
+}
+
+module.exports = globalThis[globalPoolKey];
