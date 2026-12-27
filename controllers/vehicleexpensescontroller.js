@@ -1,12 +1,15 @@
+//const db = require('../models/db');
+//const jwt = require('jsonwebtoken');
+//const config = require('../config/config.json');
+
 const db = require('../models/db');
 const jwt = require('jsonwebtoken');
-const config = require('../config/config.json');
-
+const JWT_SECRET = process.env.JWT_SECRET || process.env.SECRET || 'dev-secret';
 // Get all vehicle expenses for a specific vehicle
 exports.getVehicleExpenses = async (req, res) => {
     try {
         const vehicle_id = req.query.vehicle_id;
-        
+
         if (!vehicle_id) {
             return res.status(400).json({ message: 'Vehicle ID is required' });
         }
@@ -33,9 +36,9 @@ exports.getVehicleExpenses = async (req, res) => {
             LEFT JOIN vehicles v ON ve.vehicle_id = v.id
             WHERE ve.vehicle_id = ? AND ve.Active = 1
         `;
-        
+
         const [expenseRows] = await db.execute(expensesQuery, [vehicle_id]);
-        
+
         // Get vehicle rents for this vehicle
         const rentsQuery = `
             SELECT 
@@ -59,9 +62,9 @@ exports.getVehicleExpenses = async (req, res) => {
             LEFT JOIN vehicles v ON vr.vehicle_id = v.id
             WHERE vr.vehicle_id = ? AND vr.Active = 1
         `;
-        
+
         const [rentRows] = await db.execute(rentsQuery, [vehicle_id]);
-        
+
         // Combine expenses and rents, then sort by date
         const allRows = [...expenseRows, ...rentRows];
         allRows.sort((a, b) => {
@@ -73,16 +76,16 @@ exports.getVehicleExpenses = async (req, res) => {
             // If dates are equal, sort by ID descending
             return (b.id || 0) - (a.id || 0);
         });
-        
+
         res.json(allRows);
     } catch (err) {
         console.error('Error fetching vehicle expenses:', err);
         if (err.code === 'ER_NO_SUCH_TABLE') {
             res.json([]);
         } else {
-            res.status(500).json({ 
-                message: 'Server Error', 
-                error: err.message 
+            res.status(500).json({
+                message: 'Server Error',
+                error: err.message
             });
         }
     }
@@ -92,7 +95,7 @@ exports.getVehicleExpenses = async (req, res) => {
 exports.getVehicleTotalExpenses = async (req, res) => {
     try {
         const vehicle_id = req.query.vehicle_id;
-        
+
         if (!vehicle_id) {
             return res.status(400).json({ message: 'Vehicle ID is required' });
         }
@@ -104,10 +107,10 @@ exports.getVehicleTotalExpenses = async (req, res) => {
             FROM vehicle_expenses
             WHERE vehicle_id = ? AND Active = 1
         `;
-        
+
         const [expenseRows] = await db.execute(expensesQuery, [vehicle_id]);
         const expensesTotal = parseFloat(expenseRows[0]?.total_expenses || 0);
-        
+
         // Get rent total
         const rentQuery = `
             SELECT 
@@ -115,21 +118,21 @@ exports.getVehicleTotalExpenses = async (req, res) => {
             FROM vehicle_rent
             WHERE vehicle_id = ? AND Active = 1
         `;
-        
+
         const [rentRows] = await db.execute(rentQuery, [vehicle_id]);
         const rentTotal = parseFloat(rentRows[0]?.total_rent || 0);
-        
+
         const total = expensesTotal + rentTotal;
-        
+
         res.json({ total_expenses: total });
     } catch (err) {
         console.error('Error fetching vehicle total expenses:', err);
         if (err.code === 'ER_NO_SUCH_TABLE') {
             res.json({ total_expenses: 0 });
         } else {
-            res.status(500).json({ 
-                message: 'Server Error', 
-                error: err.message 
+            res.status(500).json({
+                message: 'Server Error',
+                error: err.message
             });
         }
     }
@@ -147,9 +150,9 @@ exports.getAllVehiclesTotalExpenses = async (req, res) => {
             WHERE Active = 1
             GROUP BY vehicle_id
         `;
-        
+
         const [expenseRows] = await db.execute(expensesQuery);
-        
+
         // Get rent totals
         const rentQuery = `
             SELECT 
@@ -159,17 +162,17 @@ exports.getAllVehiclesTotalExpenses = async (req, res) => {
             WHERE Active = 1
             GROUP BY vehicle_id
         `;
-        
+
         const [rentRows] = await db.execute(rentQuery);
-        
+
         // Convert to object for easy lookup
         const expensesMap = {};
-        
+
         // Add expenses
         expenseRows.forEach(row => {
             expensesMap[row.vehicle_id] = parseFloat(row.total_expenses || 0);
         });
-        
+
         // Add rents
         rentRows.forEach(row => {
             const vehicleId = row.vehicle_id;
@@ -179,16 +182,16 @@ exports.getAllVehiclesTotalExpenses = async (req, res) => {
                 expensesMap[vehicleId] = parseFloat(row.total_rent || 0);
             }
         });
-        
+
         res.json(expensesMap);
     } catch (err) {
         console.error('Error fetching all vehicles total expenses:', err);
         if (err.code === 'ER_NO_SUCH_TABLE') {
             res.json({});
         } else {
-            res.status(500).json({ 
-                message: 'Server Error', 
-                error: err.message 
+            res.status(500).json({
+                message: 'Server Error',
+                error: err.message
             });
         }
     }
@@ -197,10 +200,10 @@ exports.getAllVehiclesTotalExpenses = async (req, res) => {
 // Add vehicle expense
 exports.addVehicleExpense = async (req, res) => {
     const connection = await db.getConnection();
-    
+
     try {
         await connection.beginTransaction();
-        
+
         const {
             vehicle_id,
             trip_id,
@@ -233,7 +236,8 @@ exports.addVehicleExpense = async (req, res) => {
         let CB = 'admin@gmail.com'; // Default
         if (token) {
             try {
-                const decoded = jwt.verify(token, config.secret);
+                //     const decoded = jwt.verify(token, config.secret);
+                const decoded = jwt.verify(token, JWT_SECRET);
                 CB = decoded.email || decoded.username || 'admin@gmail.com';
             } catch (err) {
                 console.log('Token verification failed, using default CB');
@@ -251,9 +255,9 @@ exports.addVehicleExpense = async (req, res) => {
                  VALUES (?, 0, 0, ?, NOW(), 1)`,
                 [amount, `Vehicle Expense: ${expense_type}`]
             );
-            
+
             cash_in_hand_id = cashInHandResult.insertId;
-            
+
             // Insert into transactions table with cash_in_hand_id
             const [transactionResult] = await connection.execute(
                 `INSERT INTO transactions (
@@ -267,9 +271,9 @@ exports.addVehicleExpense = async (req, res) => {
                     CB
                 ]
             );
-            
+
             transaction_id = transactionResult.insertId;
-            
+
             // Recalculate cash in hand balance
             const [allRecords] = await connection.execute(`
                 SELECT id, debit, credit
@@ -277,7 +281,7 @@ exports.addVehicleExpense = async (req, res) => {
                 WHERE Active = 1
                 ORDER BY id ASC
             `);
-            
+
             let runningBalance = 0;
             for (const record of allRecords) {
                 runningBalance += (parseFloat(record.credit || 0) - parseFloat(record.debit || 0));
@@ -302,9 +306,9 @@ exports.addVehicleExpense = async (req, res) => {
                     CB
                 ]
             );
-            
+
             transaction_id = transactionResult.insertId;
-            
+
             // Recalculate account balance
             const [allTransactions] = await connection.execute(`
                 SELECT ID, Debit, Credit
@@ -312,7 +316,7 @@ exports.addVehicleExpense = async (req, res) => {
                 WHERE AccountID = ? AND Active = 1
                 ORDER BY ID ASC
             `, [account_id]);
-            
+
             let runningBalance = 0;
             for (const trans of allTransactions) {
                 runningBalance += (parseFloat(trans.Credit || 0) - parseFloat(trans.Debit || 0));
@@ -353,9 +357,9 @@ exports.addVehicleExpense = async (req, res) => {
         await connection.rollback();
         connection.release();
         console.error('Error adding vehicle expense:', err);
-        res.status(500).json({ 
-            message: 'Server Error', 
-            error: err.message 
+        res.status(500).json({
+            message: 'Server Error',
+            error: err.message
         });
     }
 };
@@ -363,12 +367,12 @@ exports.addVehicleExpense = async (req, res) => {
 // Delete vehicle expense (soft delete)
 exports.deleteVehicleExpense = async (req, res) => {
     const connection = await db.getConnection();
-    
+
     try {
         await connection.beginTransaction();
-        
+
         const { id } = req.body;
-        
+
         if (!id) {
             await connection.rollback();
             connection.release();
@@ -402,17 +406,17 @@ exports.deleteVehicleExpense = async (req, res) => {
                 `SELECT AccountID, cash_in_hand_id FROM transactions WHERE ID = ?`,
                 [transaction_id]
             );
-            
+
             if (transRow.length > 0) {
                 const accountId = transRow[0].AccountID;
                 const cashInHandId = transRow[0].cash_in_hand_id;
-                
+
                 // Soft delete transaction
                 await connection.execute(
                     `UPDATE transactions SET Active = 0, MD = NOW() WHERE ID = ?`,
                     [transaction_id]
                 );
-                
+
                 // Soft delete cash_in_hand entry if it exists
                 if (cashInHandId) {
                     await connection.execute(
@@ -420,7 +424,7 @@ exports.deleteVehicleExpense = async (req, res) => {
                         [cashInHandId]
                     );
                     console.log(`Soft deleted cash_in_hand entry ${cashInHandId} for vehicle expense ${id}`);
-                    
+
                     // Recalculate cash in hand balance
                     const [allRecords] = await connection.execute(`
                         SELECT id, debit, credit
@@ -428,7 +432,7 @@ exports.deleteVehicleExpense = async (req, res) => {
                         WHERE Active = 1
                         ORDER BY id ASC
                     `);
-                    
+
                     let runningBalance = 0;
                     for (const record of allRecords) {
                         runningBalance += (parseFloat(record.credit || 0) - parseFloat(record.debit || 0));
@@ -438,7 +442,7 @@ exports.deleteVehicleExpense = async (req, res) => {
                         );
                     }
                 }
-                
+
                 // Recalculate account balance if account was used
                 if (accountId) {
                     const [allTransactions] = await connection.execute(`
@@ -447,7 +451,7 @@ exports.deleteVehicleExpense = async (req, res) => {
                         WHERE AccountID = ? AND Active = 1
                         ORDER BY ID ASC
                     `, [accountId]);
-                    
+
                     let runningBalance = 0;
                     for (const trans of allTransactions) {
                         runningBalance += (parseFloat(trans.Credit || 0) - parseFloat(trans.Debit || 0));
@@ -471,9 +475,9 @@ exports.deleteVehicleExpense = async (req, res) => {
         await connection.rollback();
         connection.release();
         console.error('Error deleting vehicle expense:', err);
-        res.status(500).json({ 
-            message: 'Server Error', 
-            error: err.message 
+        res.status(500).json({
+            message: 'Server Error',
+            error: err.message
         });
     }
 };
