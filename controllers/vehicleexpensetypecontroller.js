@@ -1,7 +1,10 @@
+//const db = require('../models/db');
+//const jwt = require('jsonwebtoken');
+//const config = require('../config/config.json');
+
 const db = require('../models/db');
 const jwt = require('jsonwebtoken');
-const config = require('../config/config.json');
-
+const JWT_SECRET = process.env.JWT_SECRET || process.env.SECRET || 'dev-secret';
 // Get all vehicle expense types
 exports.getVehicleExpenseTypes = async (req, res) => {
     try {
@@ -49,7 +52,7 @@ exports.addVehicleExpenseType = async (req, res) => {
             let CB = 'admin@gmail.com'; // Default
             if (token) {
                 try {
-                    const decoded = jwt.verify(token, config.secret);
+                    const decoded = jwt.verify(token, JWT_SECRET);
                     CB = decoded.email || decoded.username || 'admin@gmail.com';
                 } catch (err) {
                     console.log('Token verification failed, using default CB');
@@ -195,8 +198,8 @@ exports.deleteVehicleExpenseType = async (req, res) => {
             if (parseInt(usageRows[0]?.count || 0) > 0) {
                 await connection.rollback();
                 connection.release();
-                return res.status(400).json({ 
-                    message: 'Cannot delete expense type. It is being used in vehicle expenses.' 
+                return res.status(400).json({
+                    message: 'Cannot delete expense type. It is being used in vehicle expenses.'
                 });
             }
 
