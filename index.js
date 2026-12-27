@@ -1,5 +1,7 @@
-// server.js
-// server.js
+const buffer = require('node:buffer');
+if (!buffer.SlowBuffer) {
+  buffer.SlowBuffer = buffer.Buffer;
+}
 const express = require('express');
 const path = require('path');
 const app = express();
